@@ -79,6 +79,21 @@ test('buildGeminiRequest hoists system text, maps tools, and sends no thinking c
   assert.deepEqual(withEffort.generationConfig?.thinkingConfig, { thinkingLevel: 'XHIGH' })
 })
 
+test('buildGeminiRequest separates follow-up user text from an unanswered functionResponse turn', () => {
+  const body = buildGeminiRequest({
+    model: 'gemini-4-neon',
+    messages: [
+      { id: '1', role: 'user', content: [{ type: 'text', text: 'find cards' }] },
+      { id: '2', role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'web_search', arguments: '{}' }] },
+      { id: '3', role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'results' }] },
+      { id: '4', role: 'user', content: [{ type: 'text', text: 'hi' }] },
+    ],
+  }, CONFIG)
+  assert.deepEqual(body.contents.map(turn => turn.role), ['user', 'model', 'user', 'model', 'user'])
+  assert.equal(body.contents[2]?.parts.every(part => part.functionResponse !== undefined), true)
+  assert.deepEqual(body.contents[4]?.parts, [{ text: 'hi' }])
+})
+
 test('the Gemini body drops additionalProperties, which the Vertex Schema message has no field for', () => {
   // The harness's own tool schemas declare `additionalProperties` on every
   // nested object (packages/interaction/tool-ask-user/src/index.ts), but
