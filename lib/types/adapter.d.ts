@@ -24,7 +24,7 @@
  * @module dsh-google-vertex/adapter
  */
 import type { FetchLike, ServiceAccount } from './auth.ts';
-import type { GenerateOptions, LlmAdapterLike, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, PreparedAdapterCall, StreamChunk } from './host.ts';
+import type { GenerateOptions, LlmAdapterLike, LlmModelInfo, LlmModelReasoningInfo, LlmProviderInfo, LlmResolvedModelInfo, PreparedAdapterCall, StreamChunk } from './host.ts';
 /** One advertised model. */
 export interface VertexModel {
     readonly id: string;
@@ -75,6 +75,8 @@ interface AdapterMetadata<C extends VertexAdapterConfig> {
     };
     /** Model description reported for this route, project and region included. */
     readonly describe: (config: C) => string;
+    /** Optional selectable reasoning tiers advertised per model id. */
+    readonly reasoning?: (model: string) => LlmModelReasoningInfo | undefined;
 }
 /**
  * One provider translator, as the shared pump reads it.

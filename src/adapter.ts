@@ -33,6 +33,7 @@ import type {
   LlmAdapterLike,
   LlmFailure,
   LlmModelInfo,
+  LlmModelReasoningInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
   PreparedAdapterCall,
@@ -98,6 +99,8 @@ interface AdapterMetadata<C extends VertexAdapterConfig> {
   readonly capacity: { contextWindow: number; defaultMaxTokens: number }
   /** Model description reported for this route, project and region included. */
   readonly describe: (config: C) => string
+  /** Optional selectable reasoning tiers advertised per model id. */
+  readonly reasoning?: (model: string) => LlmModelReasoningInfo | undefined
 }
 
 /** Terminal error finish carrying one failure. */
@@ -481,12 +484,14 @@ export abstract class VertexPublisherAdapter<C extends VertexAdapterConfig> impl
   #info(provider: string, model: string, overrideName?: string): LlmModelInfo {
     const known = this.config.models.find(entry => entry.id === model)
     const name = overrideName ?? known?.name ?? model
+    const reasoning = this.#metadata.reasoning?.(model)
     return {
       provider,
       id: model,
       name,
       description: this.#metadata.describe(this.config),
       inputModalities: ['text'],
+      ...reasoning === undefined ? {} : { reasoning },
     }
   }
 }
@@ -512,6 +517,16 @@ export class GoogleVertexAnthropicAdapter extends VertexPublisherAdapter<VertexA
       capacity: { contextWindow: config.contextWindow, defaultMaxTokens: config.maxTokens },
       describe: row =>
         `Google-hosted Anthropic model on Vertex AI (project ${row.project}, ${row.location}).`,
+      reasoning: model => ({
+        efforts: [
+          { id: 'low', name: 'Low' },
+          { id: 'medium', name: 'Medium' },
+          { id: 'high', name: 'High' },
+          { id: 'xhigh', name: 'XHigh' },
+          { id: 'max', name: 'Max' },
+        ],
+        defaultEffort: model.includes('opus-5-5') ? 'medium' : 'high',
+      }),
     }, config, options)
   }
 
@@ -523,7 +538,7 @@ export class GoogleVertexAnthropicAdapter extends VertexPublisherAdapter<VertexA
    * route's finish rides that event.
    */
   stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    return streamVertex(this.config, options, this.fetch, this.tokens, () => new StreamTranslator(), {
+    return streamVertex(this.config, options, this.fetch, this.tokens, model => new StreamTranslator(model), {
       endpoint: (model, config) => endpointFor(config.project, config.location, model),
       body: (request, config) => buildRequestBody(request, config),
       truncatedMessage: model => `google-vertex: model "${model}" stream ended before message_stop`,

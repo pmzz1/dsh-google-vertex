@@ -105,8 +105,26 @@ interface WireToolUseBlock {
   cache_control?: CacheControl
 }
 
+/** One signed thinking block on the wire. */
+interface WireThinkingBlock {
+  type: 'thinking'
+  thinking: string
+  signature: string
+}
+
+/** One opaque redacted thinking block on the wire. */
+interface WireRedactedThinkingBlock {
+  type: 'redacted_thinking'
+  data: string
+}
+
 /** Any wire content block this adapter emits. */
-type WireContentBlock = WireTextBlock | WireToolResultBlock | WireToolUseBlock
+type WireContentBlock =
+  | WireTextBlock
+  | WireToolResultBlock
+  | WireToolUseBlock
+  | WireThinkingBlock
+  | WireRedactedThinkingBlock
 
 /** One wire message. */
 export interface WireMessage {
@@ -122,6 +140,11 @@ interface WireTool {
   cache_control?: CacheControl
 }
 
+/** Supported adaptive thinking effort tiers for Anthropic on Vertex AI. */
+type AnthropicEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+const ANTHROPIC_EFFORTS: ReadonlySet<string> = new Set<AnthropicEffort>(['low', 'medium', 'high', 'xhigh', 'max'])
+
 /** The request body `:streamRawPredict` accepts. */
 interface WireRequestBody {
   anthropic_version: string
@@ -130,6 +153,8 @@ interface WireRequestBody {
   messages: WireMessage[]
   system?: WireTextBlock[]
   tools?: WireTool[]
+  thinking?: { type: 'adaptive' }
+  output_config?: { effort: AnthropicEffort }
   temperature?: number
   stop_sequences?: string[]
 }
@@ -177,8 +202,65 @@ function inputSchema(parameters: Record<string, unknown>): Record<string, unknow
   }
 }
 
+/** Read validated signed thinking/redacted_thinking replay blocks for an assistant message. */
+function readAnthropicReplay(message: GenerateOptions['messages'][number], model: string): WireContentBlock[] | undefined {
+  const source = message.source
+  if (typeof source !== 'object' || source === null) return undefined
+  const envelope = source.replayState as Record<string, unknown> | undefined
+  if (typeof envelope !== 'object' || envelope === null) return undefined
+  const response = envelope['response'] as Record<string, unknown> | undefined
+  if (typeof response !== 'object' || response === null) return undefined
+  if (response['kind'] !== 'google-vertex-anthropic' || response['version'] !== 1) return undefined
+  if (model.length > 0 && response['model'] !== model) return undefined
+  const raw = envelope['blocks']
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+
+  const replayed: WireContentBlock[] = []
+  let visibleCount = 0
+  for (const value of raw) {
+    if (typeof value !== 'object' || value === null) return undefined
+    const item = value as Record<string, unknown>
+    switch (item['type']) {
+      case 'thinking':
+        if (typeof item['thinking'] !== 'string' || typeof item['signature'] !== 'string' || item['signature'].length === 0) {
+          return undefined
+        }
+        replayed.push({ type: 'thinking', thinking: item['thinking'], signature: item['signature'] })
+        break
+      case 'redacted_thinking':
+        if (typeof item['data'] !== 'string' || item['data'].length === 0) return undefined
+        replayed.push({ type: 'redacted_thinking', data: item['data'] })
+        break
+      case 'text':
+        if (typeof item['text'] === 'string' && item['text'].length > 0) {
+          replayed.push({ type: 'text', text: item['text'] })
+          visibleCount++
+        }
+        break
+      case 'tool_use':
+        if (typeof item['id'] !== 'string' || typeof item['name'] !== 'string' || typeof item['input'] !== 'object' || item['input'] === null) {
+          return undefined
+        }
+        replayed.push({ type: 'tool_use', id: item['id'], name: item['name'], input: item['input'] })
+        visibleCount++
+        break
+      default:
+        return undefined
+    }
+  }
+  const harnessVisibleCount = message.content.filter(
+    block => (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) || block.type === 'tool-call',
+  ).length
+  if (visibleCount !== harnessVisibleCount) return undefined
+  return replayed
+}
+
 /** Project one non-system harness message onto its wire content. */
-function messageContent(message: GenerateOptions['messages'][number]): WireContentBlock[] {
+function messageContent(message: GenerateOptions['messages'][number], model: string): WireContentBlock[] {
+  if (message.role === 'assistant') {
+    const replayed = readAnthropicReplay(message, model)
+    if (replayed !== undefined) return replayed
+  }
   const content: WireContentBlock[] = []
   for (const block of message.content) {
     switch (block.type) {
@@ -194,9 +276,8 @@ function messageContent(message: GenerateOptions['messages'][number]): WireConte
         })
         break
       default:
-        // Reasoning blocks carry no reusable text: Vertex requires a signed
-        // thinking block to replay one, and this adapter never enables
-        // extended thinking, so a stray block is history from another route.
+        // Reasoning blocks without matching signed replayState belong to another
+        // route or model and cannot be replayed verbatim to Anthropic.
         break
     }
   }
@@ -210,9 +291,9 @@ function messageContent(message: GenerateOptions['messages'][number]): WireConte
  * The harness attributes a tool result to the call on the message itself
  * (`toolCallId`, `isError`); the provider reads both from the block.
  */
-function toolResultContent(message: GenerateOptions['messages'][number]): WireContentBlock[] {
+function toolResultContent(message: GenerateOptions['messages'][number], model: string): WireContentBlock[] {
   const callId = message.toolCallId
-  if (callId === undefined || callId.length === 0) return messageContent(message)
+  if (callId === undefined || callId.length === 0) return messageContent(message, model)
   return [{
     type: 'tool_result',
     tool_use_id: callId,
@@ -226,7 +307,7 @@ function toolResultContent(message: GenerateOptions['messages'][number]): WireCo
  *
  * History is projected block by block, consecutive same-role messages are
  * merged (the provider reads one turn per role), and three cache breakpoints are
- * placed: end of tools, end of system, and the final block of the conversation.
+ * placed: end of tools, end of system, and the final cacheable block of the conversation.
  * Those three make the static prefix and every earlier turn cacheable while the
  * growing tail is re-read.
  * @param options - the harness request.
@@ -234,11 +315,12 @@ function toolResultContent(message: GenerateOptions['messages'][number]): WireCo
  * @returns the wire body.
  */
 export function buildRequestBody(options: GenerateOptions, config: VertexWireConfig): WireRequestBody {
+  const model = options.model
   const messages: WireMessage[] = []
   for (const message of options.messages) {
     if (message.role === 'system' || message.role === 'developer') continue
     const role = message.role === 'assistant' ? 'assistant' : 'user'
-    const content = message.role === 'tool' ? toolResultContent(message) : messageContent(message)
+    const content = message.role === 'tool' ? toolResultContent(message, model) : messageContent(message, model)
     if (content.length === 0) continue
     const previous = messages.at(-1)
     if (previous !== undefined && previous.role === role) previous.content.push(...content)
@@ -258,8 +340,22 @@ export function buildRequestBody(options: GenerateOptions, config: VertexWireCon
   const lastSystem = system.at(-1)
   if (lastSystem !== undefined) lastSystem.cache_control = CACHE_CONTROL
   const lastMessage = messages.at(-1)
-  const lastBlock = lastMessage?.content.at(-1)
-  if (lastBlock !== undefined) lastBlock.cache_control = CACHE_CONTROL
+  if (lastMessage !== undefined) {
+    // Anthropic rejects cache_control placed directly on thinking/redacted_thinking blocks.
+    for (let i = lastMessage.content.length - 1; i >= 0; i--) {
+      const candidate = lastMessage.content[i]
+      if (candidate !== undefined && candidate.type !== 'thinking' && candidate.type !== 'redacted_thinking') {
+        candidate.cache_control = CACHE_CONTROL
+        break
+      }
+    }
+  }
+
+  const rawEffort = typeof options.reasoningEffort === 'string' ? options.reasoningEffort.toLowerCase() : undefined
+  const effort = rawEffort !== undefined && ANTHROPIC_EFFORTS.has(rawEffort)
+    ? rawEffort as AnthropicEffort
+    : undefined
+  const thinkingEnabled = effort !== undefined
 
   return {
     anthropic_version: VERTEX_ANTHROPIC_VERSION,
@@ -268,7 +364,8 @@ export function buildRequestBody(options: GenerateOptions, config: VertexWireCon
     messages,
     ...system.length === 0 ? {} : { system },
     ...tools.length === 0 ? {} : { tools },
-    ...options.temperature === undefined ? {} : { temperature: options.temperature },
+    ...thinkingEnabled ? { thinking: { type: 'adaptive' as const }, output_config: { effort } } : {},
+    ...!thinkingEnabled && options.temperature !== undefined ? { temperature: options.temperature } : {},
     ...options.stop === undefined || options.stop.length === 0 ? {} : { stop_sequences: [...options.stop] },
   }
 }
@@ -632,12 +729,16 @@ export class SseRecordReader {
 
 /** One content block being assembled from the stream. */
 interface PartialBlock {
-  blockType: 'text' | 'tool-call'
+  blockType: 'text' | 'tool-call' | 'reasoning' | 'redacted-thinking'
+  outIndex: number
   text: string
+  thinking: string
+  signature: string
+  data: string
   arguments: string
   id: string
   name: string
-  /** True for a provider block this adapter declines to project (thinking, server tools). */
+  /** True for a provider block this adapter declines to project (server tools, citations). */
   ignored: boolean
 }
 
@@ -652,17 +753,25 @@ function eventIndex(event: Record<string, unknown>): number | undefined {
  *
  * The translator is stateful because the two protocols disagree about
  * granularity: Vertex announces a content block and then streams deltas, while
- * the harness wants a start, the deltas, and an authoritative close. It is
- * tolerant of the events it does not project (`ping`, thinking, citations,
- * server tool use), because a provider that adds one must not break the turn.
+ * the harness wants a start, the deltas, and an authoritative close. Signed
+ * `thinking` and `redacted_thinking` blocks are preserved in `replayState` so
+ * subsequent turns (including tool round-trips) replay verbatim.
  */
 export class StreamTranslator {
+  readonly #model: string
   readonly #blocks = new Map<number, PartialBlock>()
+  readonly #replayBlocks: WireContentBlock[] = []
+  #hasSignedThinking = false
+  #nextOutIndex = 0
   #usage: WireUsage = {}
   #usageReported = false
   #stopReason: string | undefined
   #blocksEmitted = false
   #done = false
+
+  constructor(model = '') {
+    this.#model = model
+  }
 
   /**
    * Feed one decoded event.
@@ -689,18 +798,49 @@ export class StreamTranslator {
         const partial = this.#blocks.get(index)
         this.#blocks.delete(index)
         if (partial === undefined || partial.ignored) return []
+        if (partial.blockType === 'redacted-thinking') {
+          if (partial.data.length > 0) {
+            this.#replayBlocks.push({ type: 'redacted_thinking', data: partial.data })
+            this.#hasSignedThinking = true
+          }
+          return []
+        }
         this.#blocksEmitted = true
+        if (partial.blockType === 'reasoning') {
+          if (partial.signature.length > 0) {
+            this.#replayBlocks.push({ type: 'thinking', thinking: partial.thinking, signature: partial.signature })
+            this.#hasSignedThinking = true
+          }
+          return [{
+            type: 'block-end',
+            index: partial.outIndex,
+            block: { type: 'reasoning', text: partial.thinking },
+          }]
+        }
+        if (partial.blockType === 'text') {
+          if (partial.text.length > 0) this.#replayBlocks.push({ type: 'text', text: partial.text })
+          return [{
+            type: 'block-end',
+            index: partial.outIndex,
+            block: { type: 'text', text: partial.text },
+          }]
+        }
+        const argsText = partial.arguments.length > 0 ? partial.arguments : '{}'
+        this.#replayBlocks.push({
+          type: 'tool_use',
+          id: partial.id,
+          name: partial.name,
+          input: toolInput(argsText),
+        })
         return [{
           type: 'block-end',
-          index,
-          block: partial.blockType === 'text'
-            ? { type: 'text', text: partial.text }
-            : {
-                type: 'tool-call',
-                id: partial.id,
-                name: partial.name,
-                arguments: partial.arguments.length > 0 ? partial.arguments : '{}',
-              },
+          index: partial.outIndex,
+          block: {
+            type: 'tool-call',
+            id: partial.id,
+            name: partial.name,
+            arguments: argsText,
+          },
         }]
       }
       case 'message_delta': {
@@ -729,18 +869,74 @@ export class StreamTranslator {
     if (index === undefined || typeof raw !== 'object' || raw === null) return []
     const block = raw as Record<string, unknown>
     switch (block['type']) {
-      case 'text':
-        this.#blocks.set(index, { blockType: 'text', text: '', arguments: '', id: '', name: '', ignored: false })
-        return [{ type: 'block-start', index, blockType: 'text' }]
+      case 'text': {
+        const outIndex = this.#nextOutIndex++
+        const initialText = typeof block['text'] === 'string' ? block['text'] : ''
+        this.#blocks.set(index, {
+          blockType: 'text',
+          outIndex,
+          text: initialText,
+          thinking: '',
+          signature: '',
+          data: '',
+          arguments: '',
+          id: '',
+          name: '',
+          ignored: false,
+        })
+        return [
+          { type: 'block-start', index: outIndex, blockType: 'text' },
+          ...initialText.length > 0 ? [{ type: 'text-delta' as const, index: outIndex, text: initialText }] : [],
+        ]
+      }
+      case 'thinking': {
+        const outIndex = this.#nextOutIndex++
+        const initialThinking = typeof block['thinking'] === 'string' ? block['thinking'] : ''
+        const initialSignature = typeof block['signature'] === 'string' ? block['signature'] : ''
+        this.#blocks.set(index, {
+          blockType: 'reasoning',
+          outIndex,
+          text: '',
+          thinking: initialThinking,
+          signature: initialSignature,
+          data: '',
+          arguments: '',
+          id: '',
+          name: '',
+          ignored: false,
+        })
+        return [
+          { type: 'block-start', index: outIndex, blockType: 'reasoning' },
+          ...initialThinking.length > 0 ? [{ type: 'reasoning-delta' as const, index: outIndex, text: initialThinking }] : [],
+        ]
+      }
+      case 'redacted_thinking': {
+        const data = typeof block['data'] === 'string' ? block['data'] : ''
+        this.#blocks.set(index, {
+          blockType: 'redacted-thinking',
+          outIndex: -1,
+          text: '',
+          thinking: '',
+          signature: '',
+          data,
+          arguments: '',
+          id: '',
+          name: '',
+          ignored: false,
+        })
+        return []
+      }
       case 'tool_use': {
-        // Vertex streams a tool call as an empty input object followed by
-        // `input_json_delta` fragments; a populated one is a complete call and
-        // any later delta would duplicate it.
+        const outIndex = this.#nextOutIndex++
         const input = block['input']
         const complete = typeof input === 'object' && input !== null && Object.keys(input).length > 0
         const partial: PartialBlock = {
           blockType: 'tool-call',
+          outIndex,
           text: '',
+          thinking: '',
+          signature: '',
+          data: '',
           arguments: complete ? JSON.stringify(input) : '',
           id: typeof block['id'] === 'string' && block['id'].length > 0 ? block['id'] : `toolu_${index}`,
           name: typeof block['name'] === 'string' ? block['name'] : '',
@@ -748,10 +944,10 @@ export class StreamTranslator {
         }
         this.#blocks.set(index, partial)
         return [
-          { type: 'block-start', index, blockType: 'tool-call' },
+          { type: 'block-start', index: outIndex, blockType: 'tool-call' },
           {
             type: 'tool-call-delta',
-            index,
+            index: outIndex,
             id: partial.id,
             name: partial.name,
             argumentsDelta: partial.arguments,
@@ -759,7 +955,18 @@ export class StreamTranslator {
         ]
       }
       default:
-        this.#blocks.set(index, { blockType: 'text', text: '', arguments: '', id: '', name: '', ignored: true })
+        this.#blocks.set(index, {
+          blockType: 'text',
+          outIndex: -1,
+          text: '',
+          thinking: '',
+          signature: '',
+          data: '',
+          arguments: '',
+          id: '',
+          name: '',
+          ignored: true,
+        })
         return []
     }
   }
@@ -777,26 +984,34 @@ export class StreamTranslator {
         const text = typeof delta['text'] === 'string' ? delta['text'] : ''
         if (text.length === 0) return []
         partial.text += text
-        return [{ type: 'text-delta', index, text }]
+        return [{ type: 'text-delta', index: partial.outIndex, text }]
+      }
+      case 'thinking_delta': {
+        const thinking = typeof delta['thinking'] === 'string' ? delta['thinking'] : ''
+        if (thinking.length === 0) return []
+        partial.thinking += thinking
+        return [{ type: 'reasoning-delta', index: partial.outIndex, text: thinking }]
+      }
+      case 'signature_delta': {
+        const sig = typeof delta['signature'] === 'string' ? delta['signature'] : ''
+        if (sig.length > 0) partial.signature += sig
+        return []
       }
       case 'input_json_delta': {
         const fragment = typeof delta['partial_json'] === 'string' ? delta['partial_json'] : ''
         if (fragment.length === 0) return []
         partial.arguments += fragment
-        return [{ type: 'tool-call-delta', index, id: partial.id, argumentsDelta: fragment }]
+        return [{ type: 'tool-call-delta', index: partial.outIndex, id: partial.id, argumentsDelta: fragment }]
       }
       default:
         return []
     }
   }
 
-  /** Terminal chunks: usage, then the mapped finish reason. */
+  /** Terminal chunks: usage, then the mapped finish reason (with signed thinking replayState). */
   #finish(): StreamChunk[] {
     this.#done = true
     const reason = mapStopReason(this.#stopReason)
-    // A completed turn that produced nothing is a degenerate provider response,
-    // not a successful empty answer; a provider-reported failure keeps its own
-    // reason, which is the more specific account of the same turn.
     if (!this.#blocksEmitted && reason.kind !== 'error') {
       return [{
         type: 'finish',
@@ -809,11 +1024,12 @@ export class StreamTranslator {
         },
       }]
     }
-    // Usage accompanies a real provider report; a synthesized zero would claim
-    // a measurement that never happened.
+    const replayState = this.#hasSignedThinking
+      ? { response: { kind: 'google-vertex-anthropic', version: 1, model: this.#model }, blocks: this.#replayBlocks }
+      : undefined
     return [
       ...this.#usageReported ? [{ type: 'usage' as const, usage: mapUsage(this.#usage) }] : [],
-      { type: 'finish', reason },
+      { type: 'finish', reason, ...replayState === undefined ? {} : { replayState } },
     ]
   }
 

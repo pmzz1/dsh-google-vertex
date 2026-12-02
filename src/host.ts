@@ -67,6 +67,7 @@ export interface GenerateOptions {
   readonly temperature?: number
   readonly maxTokens?: number
   readonly stop?: readonly string[]
+  readonly reasoningEffort?: string
   readonly signal?: AbortSignal
 }
 
@@ -109,10 +110,24 @@ interface ReplayEnvelope {
 export type StreamChunk =
   | { readonly type: 'block-start'; readonly index: number; readonly blockType: string }
   | { readonly type: 'text-delta'; readonly index: number; readonly text: string }
+  | { readonly type: 'reasoning-delta'; readonly index: number; readonly text: string }
   | { readonly type: 'tool-call-delta'; readonly index: number; readonly id: string; readonly name?: string; readonly argumentsDelta: string }
   | { readonly type: 'block-end'; readonly index: number; readonly block: ContentBlock }
   | { readonly type: 'usage'; readonly usage: TokenUsage }
   | { readonly type: 'finish'; readonly reason: FinishReason; readonly replayState?: ReplayEnvelope }
+
+/** One selectable reasoning effort tier. */
+export interface LlmReasoningEffortInfo {
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+}
+
+/** Adapter-advertised reasoning capabilities for a model. */
+export interface LlmModelReasoningInfo {
+  readonly efforts: readonly LlmReasoningEffortInfo[]
+  readonly defaultEffort?: string
+}
 
 /** Display metadata for one adapter-owned provider route. */
 export interface LlmProviderInfo {
@@ -127,6 +142,7 @@ export interface LlmModelInfo {
   readonly name: string
   readonly description?: string
   readonly inputModalities?: readonly string[]
+  readonly reasoning?: LlmModelReasoningInfo
 }
 
 /** Exact-route model metadata resolved by its owning adapter. */

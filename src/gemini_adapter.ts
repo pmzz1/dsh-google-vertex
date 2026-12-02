@@ -67,6 +67,24 @@ export class GoogleVertexGeminiAdapter extends VertexPublisherAdapter<GeminiAdap
       capacity: GEMINI_CAPACITY,
       describe: row =>
         `Google Gemini on Vertex AI (project ${row.project}, ${row.location}).`,
+      reasoning: model => model.startsWith('gemini-4-neon') || model.startsWith('gemini-4-hydrogen')
+        ? {
+            efforts: [
+              { id: 'low', name: 'Low' },
+              { id: 'medium', name: 'Medium' },
+              { id: 'high', name: 'High' },
+              { id: 'xhigh', name: 'XHigh' },
+            ],
+            defaultEffort: 'high',
+          }
+        : {
+            efforts: [
+              { id: 'low', name: 'Low' },
+              { id: 'medium', name: 'Medium' },
+              { id: 'high', name: 'High' },
+            ],
+            defaultEffort: 'medium',
+          },
     }, config, options)
   }
 

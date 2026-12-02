@@ -67,8 +67,16 @@ test('buildGeminiRequest hoists system text, maps tools, and sends no thinking c
   assert.deepEqual(body.contents[2], { role: 'user', parts: [{ text: 'more' }] })
   assert.equal(body.tools?.[0]?.functionDeclarations[0]?.name, 'get_weather')
   assert.deepEqual(body.generationConfig, { maxOutputTokens: DEFAULT_GEMINI_MAX_TOKENS, temperature: 0.2, stopSequences: ['STOP'] })
-  // Gemini 2.5 Pro refuses a zero thinking budget, so none is ever sent.
+  // Without reasoningEffort, no thinkingConfig is sent so Gemini uses dynamic thinking.
   assert.equal('thinkingConfig' in (body.generationConfig ?? {}), false)
+
+  // With reasoningEffort, thinkingConfig.thinkingLevel is forwarded in uppercase.
+  const withEffort = buildGeminiRequest({
+    model: 'gemini-4-neon',
+    reasoningEffort: 'xhigh',
+    messages: [{ id: '1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+  }, CONFIG)
+  assert.deepEqual(withEffort.generationConfig?.thinkingConfig, { thinkingLevel: 'XHIGH' })
 })
 
 test('the Gemini body drops additionalProperties, which the Vertex Schema message has no field for', () => {

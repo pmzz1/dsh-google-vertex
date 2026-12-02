@@ -107,6 +107,16 @@ interface GeminiToolDeclaration {
   parameters: Record<string, unknown>
 }
 
+/** Supported Gemini thinking levels on Vertex AI. */
+type GeminiThinkingLevel = 'LOW' | 'MEDIUM' | 'HIGH' | 'XHIGH'
+
+const GEMINI_THINKING_LEVELS: Record<string, GeminiThinkingLevel> = {
+  low: 'LOW',
+  medium: 'MEDIUM',
+  high: 'HIGH',
+  xhigh: 'XHIGH',
+}
+
 /** The request body `:streamGenerateContent` accepts. */
 export interface GeminiRequestBody {
   contents: GeminiContent[]
@@ -116,6 +126,9 @@ export interface GeminiRequestBody {
     temperature?: number
     maxOutputTokens?: number
     stopSequences?: string[]
+    thinkingConfig?: {
+      thinkingLevel: GeminiThinkingLevel
+    }
   }
 }
 
@@ -375,10 +388,15 @@ export function buildGeminiRequest(options: GenerateOptions, config: VertexWireC
     parameters: geminiSchema(tool.parameters),
   }))
 
+  const thinkingLevel = typeof options.reasoningEffort === 'string'
+    ? GEMINI_THINKING_LEVELS[options.reasoningEffort.toLowerCase()]
+    : undefined
+
   const generationConfig: GeminiRequestBody['generationConfig'] = {
     maxOutputTokens: options.maxTokens ?? config.maxTokens,
     ...options.temperature === undefined ? {} : { temperature: options.temperature },
     ...options.stop === undefined || options.stop.length === 0 ? {} : { stopSequences: [...options.stop] },
+    ...thinkingLevel === undefined ? {} : { thinkingConfig: { thinkingLevel } },
   }
 
   return {

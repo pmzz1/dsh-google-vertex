@@ -57,6 +57,8 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "4.1.0",
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.4 <1.0.0-0",
+    "@deepseek-ai/schemastery": ">=3.18.0 <4.0.0",
     "@deepseek-ai/dsh-client-locale": "*",
     "@deepseek-ai/dsh-client-ui-plugin-manager": "*",
     "@deepseek-ai/dsh-client-ui-renderer": "*",
@@ -78,16 +80,15 @@
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.1.0",
+    "@deepseek-ai/dsh-error": "0.2.2-rc.4",
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.4",
+    "@deepseek-ai/schemastery": "3.19.0",
     "@types/node": "^22.20.2",
     "typescript": "^7.0.2"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/maci0/dsh-google-vertex.git"
+    "url": "https://github.com/pmzz1/dsh-google-vertex.git"
   },
-  "icon": "./icon.svg",
-  "dependencies": {
-    "@deepseek-ai/dsh-llm": "0.2.2-rc.4",
-    "@deepseek-ai/schemastery": "3.19.0"
-  }
+  "icon": "./icon.svg"
 }

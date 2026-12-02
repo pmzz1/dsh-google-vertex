@@ -71,6 +71,8 @@ interface GeminiToolDeclaration {
     description: string;
     parameters: Record<string, unknown>;
 }
+/** Supported Gemini thinking levels on Vertex AI. */
+type GeminiThinkingLevel = 'LOW' | 'MEDIUM' | 'HIGH' | 'XHIGH';
 /** The request body `:streamGenerateContent` accepts. */
 export interface GeminiRequestBody {
     contents: GeminiContent[];
@@ -86,6 +88,9 @@ export interface GeminiRequestBody {
         temperature?: number;
         maxOutputTokens?: number;
         stopSequences?: string[];
+        thinkingConfig?: {
+            thinkingLevel: GeminiThinkingLevel;
+        };
     };
 }
 /**

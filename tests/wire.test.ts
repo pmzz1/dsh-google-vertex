@@ -259,21 +259,74 @@ test('a tool turn emits a raw-JSON argument stream and a complete tool-call bloc
   ])
 })
 
-test('thinking and server-tool blocks are declined without desynchronizing indexes', () => {
+test('thinking blocks stream as reasoning with signed replayState while unknown blocks are declined', () => {
   const { chunks } = translate([
     { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
     { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'hmm' } },
     { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'abc' } },
     { type: 'content_block_stop', index: 0 },
-    { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
-    { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'hi' } },
+    { type: 'content_block_start', index: 1, content_block: { type: 'server_tool_use', id: 'srv_1', name: 'web' } },
     { type: 'content_block_stop', index: 1 },
+    { type: 'content_block_start', index: 2, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: 'hi' } },
+    { type: 'content_block_stop', index: 2 },
     { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
     { type: 'message_stop' },
   ])
-  assert.deepEqual(chunks[0], { type: 'block-start', index: 1, blockType: 'text' })
-  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
-  assert.equal(chunks.some(chunk => chunk.type === 'block-end' && chunk.index === 0), false)
+  assert.deepEqual(chunks.slice(0, 6), [
+    { type: 'block-start', index: 0, blockType: 'reasoning' },
+    { type: 'reasoning-delta', index: 0, text: 'hmm' },
+    { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'hmm' } },
+    { type: 'block-start', index: 1, blockType: 'text' },
+    { type: 'text-delta', index: 1, text: 'hi' },
+    { type: 'block-end', index: 1, block: { type: 'text', text: 'hi' } },
+  ])
+  const finish = chunks.at(-1)
+  assert.equal(finish?.type, 'finish')
+  assert.deepEqual(finish.type === 'finish' ? finish.replayState : undefined, {
+    response: { kind: 'google-vertex-anthropic', version: 1, model: '' },
+    blocks: [
+      { type: 'thinking', thinking: 'hmm', signature: 'abc' },
+      { type: 'text', text: 'hi' },
+    ],
+  })
+})
+
+test('buildRequestBody forwards adaptive thinking effort, omits temperature, and replays signed thinking blocks', () => {
+  const translator = new StreamTranslator('claude-opus-5-5')
+  const chunks = [
+    ...translator.handle({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }),
+    ...translator.handle({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'plan' } }),
+    ...translator.handle({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig_1' } }),
+    ...translator.handle({ type: 'content_block_stop', index: 0 }),
+    ...translator.handle({ type: 'content_block_start', index: 1, content_block: { type: 'redacted_thinking', data: 'enc_2' } }),
+    ...translator.handle({ type: 'content_block_stop', index: 1 }),
+    ...translator.handle({ type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: 'tu_1', name: 'read', input: {} } }),
+    ...translator.handle({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"path":"a.txt"}' } }),
+    ...translator.handle({ type: 'content_block_stop', index: 2 }),
+    ...translator.handle({ type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
+    ...translator.handle({ type: 'message_stop' }),
+  ]
+  const finish = chunks.find(chunk => chunk.type === 'finish')
+  const assistantBlocks = chunks.filter(chunk => chunk.type === 'block-end').map(chunk => chunk.block)
+  const body = buildRequestBody({
+    model: 'claude-opus-5-5',
+    reasoningEffort: 'xhigh',
+    temperature: 0.7,
+    messages: [
+      { id: '1', role: 'user', content: [{ type: 'text', text: 'check file' }] },
+      { id: '2', role: 'assistant', content: assistantBlocks, source: { kind: 'model', replayState: finish?.type === 'finish' ? finish.replayState : undefined } },
+      { id: '3', role: 'tool', toolCallId: 'tu_1', content: [{ type: 'text', text: 'ok' }] },
+    ],
+  }, CONFIG)
+  assert.deepEqual(body.thinking, { type: 'adaptive' })
+  assert.deepEqual(body.output_config, { effort: 'xhigh' })
+  assert.equal('temperature' in body, false)
+  assert.deepEqual(body.messages[1]?.content, [
+    { type: 'thinking', thinking: 'plan', signature: 'sig_1' },
+    { type: 'redacted_thinking', data: 'enc_2' },
+    { type: 'tool_use', id: 'tu_1', name: 'read', input: { path: 'a.txt' } },
+  ])
 })
 
 test('a stream-level error event is a terminal failure chunk', () => {

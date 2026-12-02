@@ -68,8 +68,19 @@ interface WireToolUseBlock {
     input: unknown;
     cache_control?: CacheControl;
 }
+/** One signed thinking block on the wire. */
+interface WireThinkingBlock {
+    type: 'thinking';
+    thinking: string;
+    signature: string;
+}
+/** One opaque redacted thinking block on the wire. */
+interface WireRedactedThinkingBlock {
+    type: 'redacted_thinking';
+    data: string;
+}
 /** Any wire content block this adapter emits. */
-type WireContentBlock = WireTextBlock | WireToolResultBlock | WireToolUseBlock;
+type WireContentBlock = WireTextBlock | WireToolResultBlock | WireToolUseBlock | WireThinkingBlock | WireRedactedThinkingBlock;
 /** One wire message. */
 export interface WireMessage {
     role: 'user' | 'assistant';
@@ -82,6 +93,8 @@ interface WireTool {
     input_schema: Record<string, unknown>;
     cache_control?: CacheControl;
 }
+/** Supported adaptive thinking effort tiers for Anthropic on Vertex AI. */
+type AnthropicEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 /** The request body `:streamRawPredict` accepts. */
 interface WireRequestBody {
     anthropic_version: string;
@@ -90,6 +103,12 @@ interface WireRequestBody {
     messages: WireMessage[];
     system?: WireTextBlock[];
     tools?: WireTool[];
+    thinking?: {
+        type: 'adaptive';
+    };
+    output_config?: {
+        effort: AnthropicEffort;
+    };
     temperature?: number;
     stop_sequences?: string[];
 }
@@ -112,7 +131,7 @@ export declare function resultText(blocks: readonly ContentBlock[]): string;
  *
  * History is projected block by block, consecutive same-role messages are
  * merged (the provider reads one turn per role), and three cache breakpoints are
- * placed: end of tools, end of system, and the final block of the conversation.
+ * placed: end of tools, end of system, and the final cacheable block of the conversation.
  * Those three make the static prefix and every earlier turn cacheable while the
  * growing tail is re-read.
  * @param options - the harness request.
@@ -254,12 +273,13 @@ export declare class SseRecordReader {
  *
  * The translator is stateful because the two protocols disagree about
  * granularity: Vertex announces a content block and then streams deltas, while
- * the harness wants a start, the deltas, and an authoritative close. It is
- * tolerant of the events it does not project (`ping`, thinking, citations,
- * server tool use), because a provider that adds one must not break the turn.
+ * the harness wants a start, the deltas, and an authoritative close. Signed
+ * `thinking` and `redacted_thinking` blocks are preserved in `replayState` so
+ * subsequent turns (including tool round-trips) replay verbatim.
  */
 export declare class StreamTranslator {
     #private;
+    constructor(model?: string);
     /**
      * Feed one decoded event.
      * @param event - the parsed SSE payload.
