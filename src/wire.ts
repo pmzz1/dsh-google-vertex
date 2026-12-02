@@ -514,6 +514,7 @@ function codeForDetail(detail: string): string | undefined {
   if (/prompt is too long|input (?:is )?too long|maximum context length|context length|too many tokens|exceeds the maximum/i.test(detail)) {
     return CONTEXT_WINDOW_EXCEEDED_CODE
   }
+  if (/try again later|rate limit/i.test(detail)) return 'RATE_LIMIT'
   if (/RESOURCE_EXHAUSTED|quota/i.test(detail)) return QUOTA_EXCEEDED_CODE
   return undefined
 }

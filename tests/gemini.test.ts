@@ -362,7 +362,7 @@ test('an in-band error envelope ends the stream with the provider classification
   assert.equal(translator.sawFinish, false)
   assert.deepEqual(chunks, [{
     type: 'finish',
-    reason: { kind: 'error', failure: { message: 'google-vertex: Rate limit exceeded', code: 'QUOTA' } },
+    reason: { kind: 'error', failure: { message: 'google-vertex: Rate limit exceeded', code: 'RATE_LIMIT' } },
   }])
   // Terminal: a later payload cannot add a second terminal chunk.
   assert.deepEqual(translator.handle({ candidates: [{ content: { parts: [{ text: 'late' }] }, finishReason: 'STOP' }] }), [])

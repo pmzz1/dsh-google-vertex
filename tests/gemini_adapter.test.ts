@@ -293,8 +293,8 @@ test('model metadata comes from the catalog and reports the family capacities', 
   assert.equal(adapter.imageRequestPricing('google-vertex-gemini', 'gemini-9'), undefined)
 })
 
-test('a refused HTTP response classifies RESOURCE_EXHAUSTED the way the in-band envelope does', async () => {
-  // Vertex's 429 body names the quota condition in `status`, not in `message`.
+test('a refused HTTP response classifies transient RESOURCE_EXHAUSTED as RATE_LIMIT for retry', async () => {
+  // Vertex's transient DSQ 429 carries status RESOURCE_EXHAUSTED with "Please try again later."
   const body = '{"error":{"code":429,"message":"Resource exhausted. Please try again later.","status":"RESOURCE_EXHAUSTED"}}'
   const fetch: FetchLike = () => Promise.resolve(new Response(body, { status: 429, headers: { 'content-type': 'application/json', 'Retry-After': '12' } }))
   const adapter = new GoogleVertexGeminiAdapter(CONFIG, { fetch, tokens: tokens() })
@@ -303,7 +303,7 @@ test('a refused HTTP response classifies RESOURCE_EXHAUSTED the way the in-band 
   assert.equal(chunks.length, 1)
   const finish = chunks[0]
   assert.ok(finish?.type === 'finish' && finish.reason.kind === 'error')
-  assert.equal(finish.reason.failure.code, 'QUOTA')
+  assert.equal(finish.reason.failure.code, 'RATE_LIMIT')
   assert.equal(finish.reason.failure.status, 429)
   assert.equal(finish.reason.failure.providerRetryAfterMs, 12_000)
   assert.match(finish.reason.failure.message, /Resource exhausted\. Please try again later\./)
